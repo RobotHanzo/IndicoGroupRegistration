@@ -5,6 +5,8 @@ only place a member's price can move upward, and the only place a balance can
 come into existence.
 """
 
+from sqlalchemy.exc import DBAPIError
+
 from indico.core.db import db
 from indico.modules.events import Event
 from indico.modules.events.registration.models.forms import RegistrationForm
@@ -47,6 +49,33 @@ def get_due_groups(reference_dt=None):
                     effective_deadline_column().isnot(None),
                     effective_deadline_column() <= reference_dt)
             .all())
+
+
+def _fetch_due_groups(reference_dt):
+    """`get_due_groups`, from a session that is fit to query.
+
+    This is the first statement a Celery worker child sends for up to a quarter
+    of an hour, and children are replaced whenever one is killed.  If the
+    connection under the session has been dropped by then (the database
+    restarted, or the link to it was cut while workers were replaced), SQLAlchemy keeps
+    the dead transaction open and refuses every statement with
+    `PendingRollbackError` until somebody rolls it back -- and this lookup sits
+    outside the per-group `try`, so the whole run died without repricing
+    anybody, and the next one fifteen minutes later was no better placed.
+
+    Rolling back first costs nothing: the task has not written anything yet.
+    A disconnect *during* the lookup is retried once on a fresh connection;
+    anything else, or a second disconnect, still raises, because then the
+    database really is not there.
+    """
+    db.session.rollback()
+    try:
+        return get_due_groups(reference_dt)
+    except DBAPIError as exc:
+        if not exc.connection_invalidated:
+            raise
+        db.session.rollback()
+        return get_due_groups(reference_dt)
 
 
 def reconcile_group(group):
@@ -92,7 +121,7 @@ def reconcile_due_groups(reference_dt=None):
     from indico_group_registration.plugin import GroupRegistrationPlugin
 
     reconciled = []
-    for group in get_due_groups(reference_dt):
+    for group in _fetch_due_groups(reference_dt):
         try:
             if reconcile_group(group) is not None:
                 reconciled.append(group)
